@@ -1,0 +1,13 @@
+# 로컬 개발용 보조 서비스
+#   docker compose up -d mailpit
+#   - SMTP : localhost:1025 (앱이 메일을 보내는 곳, 실제로 외부로 나가지 않음)
+#   - Web  : http://localhost:8025 (받은 메일 확인)
+services:
+  mailpit:
+    image: axllent/mailpit:v1.21
+    container_name: intermate-mailpit
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    restart: unless-stopped
+

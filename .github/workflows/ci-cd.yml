@@ -1,0 +1,135 @@
+# Backend CI/CD
+# - PR(main·develop), 수동 실행 : test 만
+# - main 푸시(= develop → main 머지)   : test → ECR 이미지 빌드·푸시 → EC2 배포
+#
+# 필요한 GitHub Secrets (Settings → Secrets and variables → Actions)
+#   AWS_ROLE_ARN     GitHub OIDC 로 맡을 IAM 역할 ARN (ECR 푸시 권한)
+#   EC2_HOST         EC2 탄력적 IP
+#   EC2_USER         ubuntu
+#   EC2_SSH_KEY      EC2 키 페어의 개인 키(.pem) 전체 내용
+#   EC2_DEPLOY_DIR   서버의 배포 폴더 (예: /home/ubuntu/intermate)
+name: Backend CI/CD
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-northeast-2
+  ECR_REPOSITORY: intermate-backend
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # @SpringBootTest(contextLoads) 가 붙을 DB. 리포지토리 테스트는 Testcontainers 가 따로 MySQL 을 띄운다
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: intermate_test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+    env:
+      DB_URL: jdbc:mysql://127.0.0.1:3306/intermate_test?serverTimezone=Asia/Seoul&characterEncoding=UTF-8
+      DB_USERNAME: root
+      DB_PASSWORD: root
+      MAIL_USERNAME: ci@intermate.local
+      MAIL_PASSWORD: ci-dummy
+    steps:
+      - uses: actions/checkout@v5
+
+      # CI 전용 일회성 JWT 키 (운영 키와 무관)
+      - name: Generate dummy JWT secret
+        run: echo "JWT_SECRET=$(openssl rand -base64 64 | tr -d '\n')" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Test
+        run: chmod +x gradlew && ./gradlew test --no-daemon
+
+      - name: Upload test report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report
+          path: build/reports/tests/test
+          retention-days: 7
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: deploy-prod
+    permissions:
+      id-token: write   # OIDC 토큰 발급 (AWS 액세스 키를 저장하지 않는다)
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # EC2 가 x86(t3)이므로 러너(x86)에서 그대로 빌드한다. Graviton(t4g)이면 buildx 로 linux/arm64 빌드 필요
+      - name: Build & push image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          docker build \
+            -t $REGISTRY/$ECR_REPOSITORY:${{ github.sha }} \
+            -t $REGISTRY/$ECR_REPOSITORY:latest .
+          docker push --all-tags $REGISTRY/$ECR_REPOSITORY
+
+      # EC2 는 인스턴스 역할(ECR ReadOnly)로 pull 한다
+      # up -d 는 바뀐 app 만 교체하고, app 이 healthy 가 될 때까지 기다린다 (실패하면 이 단계가 실패)
+      - name: Deploy on EC2
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          command_timeout: 10m
+          script: |
+            set -e
+            cd ${{ secrets.EC2_DEPLOY_DIR }}
+            aws ecr get-login-password --region ${{ env.AWS_REGION }} \
+              | docker login --username AWS --password-stdin ${{ steps.ecr.outputs.registry }}
+            docker compose -f docker-compose.prod.yml pull app
+            docker compose -f docker-compose.prod.yml up -d
+            docker image prune -f
+
+      # 공개 API(게시판 목록)가 200 이면 Nginx·TLS·앱·DB 까지 정상
+      # 운영은 Swagger 를 끄므로(#91) API 문서가 404 인지도 확인한다
+      - name: Smoke test
+        run: |
+          ok=false
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://api.intermate.site/api/boards?boardType=INFO&size=1" || true)
+            echo "GET /api/boards?boardType=INFO -> HTTP $code"
+            [ "$code" = "200" ] && { ok=true; break; }
+            sleep 5
+          done
+          [ "$ok" = true ] || exit 1
+          docs=$(curl -s -o /dev/null -w '%{http_code}' https://api.intermate.site/v3/api-docs || true)
+          echo "GET /v3/api-docs -> HTTP $docs"
+          [ "$docs" = "404" ] || { echo "운영에서 API 문서가 열려 있습니다"; exit 1; }

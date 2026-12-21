@@ -1,0 +1,14 @@
+# 로컬 프로필: SPRING_PROFILES_ACTIVE=local 로 실행
+# 메일을 Gmail 대신 Mailpit(docker-compose.yml)으로 보낸다. 받은 메일은 http://localhost:8025 에서 확인
+spring:
+  mail:
+    host: localhost
+    port: 1025
+    username: no-reply@intermate.local   # 발신자 주소로만 쓰임 (Mailpit 은 인증 없음)
+    password:
+    properties:
+      mail.smtp.auth: false
+      mail.smtp.starttls.enable: false
+
+frontend:
+  url: ${FRONTEND_URL:http://localhost:5173}

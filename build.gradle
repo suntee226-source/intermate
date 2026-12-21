@@ -1,0 +1,108 @@
+plugins {
+	id 'java'
+	id 'org.springframework.boot' version '4.2.0'
+	id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+
+java {
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(21)
+	}
+}
+
+repositories {
+	mavenCentral()
+}
+
+ext {
+	set('springAiVersion', '2.1.0')
+}
+
+dependencyManagement {
+	imports {
+		mavenBom "org.springframework.ai:spring-ai-bom:${springAiVersion}"
+	}
+}
+
+dependencies {
+	implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+	implementation 'org.springframework.boot:spring-boot-starter-validation'
+	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+	implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.1'
+	implementation 'org.springframework.boot:spring-boot-starter-security'
+	implementation 'org.springframework.boot:spring-boot-starter-mail'
+	implementation 'org.springframework.boot:spring-boot-starter-oauth2-client'
+	implementation 'io.jsonwebtoken:jjwt-api:0.12.6'
+	implementation 'org.springframework.ai:spring-ai-starter-model-openai'
+	implementation 'org.springframework.boot:spring-boot-starter-actuator'
+	// 운영 DB 스키마 마이그레이션 (src/main/resources/db/migration). local 은 ddl-auto: update 를 그대로 쓴다
+	implementation 'org.springframework.boot:spring-boot-starter-flyway'
+	implementation 'org.flywaydb:flyway-mysql'
+
+	runtimeOnly 'io.jsonwebtoken:jjwt-impl:0.12.6'
+	runtimeOnly 'io.jsonwebtoken:jjwt-jackson:0.12.6'
+
+	compileOnly 'org.projectlombok:lombok'
+	annotationProcessor 'org.projectlombok:lombok'
+
+	runtimeOnly 'com.mysql:mysql-connector-j'
+
+	testImplementation 'org.springframework.boot:spring-boot-starter-data-jpa-test'
+	testImplementation 'org.springframework.boot:spring-boot-starter-validation-test'
+	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+	testImplementation 'org.springframework.security:spring-security-test'
+	testImplementation 'org.springframework.boot:spring-boot-testcontainers'
+	testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
+	testImplementation 'org.testcontainers:testcontainers-mysql'
+
+	testCompileOnly 'org.projectlombok:lombok'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+	testAnnotationProcessor 'org.projectlombok:lombok'
+}
+
+tasks.named('test') {
+	useJUnitPlatform {
+		// 실제 OpenAI API를 호출하는 채점 평가는 gradingEval 태스크로만 실행한다
+		excludeTags 'grading-eval'
+	}
+}
+
+// 채점 평가 세트를 실제 OpenAI API로 채점해 사람 라벨과 비교한다 (API 비용 발생)
+// 예: ./gradlew gradingEval -Peval.repeats=3 -Peval.filter=Q04
+tasks.register('gradingEval', Test) {
+	description = '채점 평가 세트를 실제 AI로 채점하고 build/reports/grading-eval 에 리포트를 만든다'
+	group = 'verification'
+	testClassesDirs = sourceSets.test.output.classesDirs
+	classpath = sourceSets.test.runtimeClasspath
+	useJUnitPlatform {
+		includeTags 'grading-eval'
+	}
+	outputs.upToDateWhen { false }
+	testLogging {
+		showStandardStreams = true
+		events 'skipped', 'failed'
+	}
+	['eval.dataset', 'eval.repeats', 'eval.concurrency', 'eval.filter', 'eval.minKpExact'].each { key ->
+		if (project.hasProperty(key)) {
+			systemProperty key, project.property(key)
+		}
+	}
+	systemProperty 'eval.outputDir', layout.buildDirectory.dir('reports/grading-eval').get().asFile.absolutePath
+	doFirst {
+		// .env의 OPENAI_* 값을 넘긴다. 이미 설정된 환경변수가 우선한다
+		def envFile = file('.env')
+		if (envFile.exists()) {
+			envFile.eachLine('UTF-8') { line ->
+				def matcher = line =~ /^\s*(OPENAI_[A-Z_]+)\s*=\s*(.*?)\s*$/
+				// 빈 값은 넘기지 않는다. 단, 추론 강도는 빈 값이어야 "보내지 않음"이 되므로 그대로 넘긴다
+				def keepEmpty = matcher.matches() && matcher.group(1) == 'OPENAI_REASONING_EFFORT'
+				if (matcher.matches() && (matcher.group(2) || keepEmpty) && System.getenv(matcher.group(1)) == null) {
+					environment matcher.group(1), matcher.group(2)
+				}
+			}
+		}
+	}
+}
